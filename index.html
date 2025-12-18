@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Arix Signature Christmas Tree</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              serif: ['Playfair Display', 'serif', 'system-ui'],
+            },
+            colors: {
+              emerald: {
+                900: '#064e3b',
+              },
+              amber: {
+                400: '#fbbf24',
+              }
+            },
+            animation: {
+              'fade-in-down': 'fadeInDown 1s ease-out forwards',
+            },
+            keyframes: {
+              fadeInDown: {
+                '0%': { opacity: '0', transform: 'translateY(-20px)' },
+                '100%': { opacity: '1', transform: 'translateY(0)' },
+              }
+            }
+          }
+        }
+      }
+    </script>
+
+    <!-- Google Fonts -->
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;1,400&display=swap');
+      body { margin: 0; background-color: #000; overflow: hidden; }
+    </style>
+
+    <!-- Import Map for Modules -->
+    <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.2.0",
+    "react-dom": "https://esm.sh/react-dom@18.2.0",
+    "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+    "three": "https://esm.sh/three@0.160.0",
+    "@react-three/fiber": "https://esm.sh/@react-three/fiber@8.15.14?external=react,react-dom,three",
+    "@react-three/drei": "https://esm.sh/@react-three/drei@9.99.0?external=react,react-dom,three,@react-three/fiber",
+    "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@2.16.0?external=react,react-dom,three,@react-three/fiber",
+    "uuid": "https://esm.sh/uuid@9.0.1",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
+    "react/": "https://esm.sh/react@^19.2.3/"
+  }
+}
+</script>
+
+    <!-- Babel for in-browser JSX compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+      import React, { useState, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import * as THREE from 'three';
+      import { Canvas, useFrame, useThree } from '@react-three/fiber';
+      import { OrbitControls, Environment, ContactShadows, Stars } from '@react-three/drei';
+      import { EffectComposer, Bloom, Vignette, Noise } from '@react-three/postprocessing';
+
+      // ----------------------------------------------------------------------
+      // TYPES & CONSTANTS
+      // ----------------------------------------------------------------------
+      
+      const TreeMorphState = {
+        SCATTERED: 'SCATTERED',
+        TREE_SHAPE: 'TREE_SHAPE'
+      };
+
+      const THEME = {
+        emerald: '#00281f',
+        emeraldLight: '#0b4a3a',
+        gold: '#ffd700',
+        goldPale: '#fceeb5',
+        goldDark: '#b8860b',
+      };
+
+      // ----------------------------------------------------------------------
+      // SHADERS
+      // ----------------------------------------------------------------------
+
+      const foliageVertexShader = `
+        uniform float uTime;
+        uniform float uMorphFactor; // 0.0 = Scattered, 1.0 = Tree
+        uniform float uPixelRatio;
+        
+        attribute vec3 aScatterPos;
+        attribute vec3 aTreePos;
+        attribute float aPhase;
+        attribute float aSize;
+
+        varying float vAlpha;
+        varying vec3 vColor;
+
+        void main() {
+          // 1. Calculate Target Position based on Morph Factor
+          vec3 currentPos = mix(aScatterPos, aTreePos, uMorphFactor);
+
+          // 2. Add "Breathing" / Floating Animation
+          float floatAmp = mix(0.5, 0.05, uMorphFactor); 
+          float floatFreq = mix(0.5, 2.0, uMorphFactor);
+          
+          currentPos.y += sin(uTime * floatFreq + aPhase) * floatAmp;
+          currentPos.x += cos(uTime * floatFreq * 0.5 + aPhase) * (floatAmp * 0.5);
+
+          vec4 mvPosition = modelViewMatrix * vec4(currentPos, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+
+          // 3. Dynamic Point Size
+          gl_PointSize = aSize * uPixelRatio * (40.0 / -mvPosition.z);
+
+          // 4. Color logic
+          // 0.0 is Emerald, 1.0 is Gold. 
+          vColor = mix(vec3(0.0, 0.2, 0.1), vec3(1.0, 0.84, 0.0), smoothstep(-5.0, 5.0, currentPos.y) * uMorphFactor * 0.5);
+          
+          // Add opacity fade near camera
+          vAlpha = smoothstep(1.0, 5.0, -mvPosition.z);
+        }
+      `;
+
+      const foliageFragmentShader = `
+        varying float vAlpha;
+        varying vec3 vColor;
+
+        void main() {
+          // Soft circular particle
+          vec2 center = gl_PointCoord - 0.5;
+          float dist = length(center);
+          float alpha = smoothstep(0.5, 0.05, dist) * vAlpha;
+
+          if (alpha < 0.01) discard;
+
+          // Add a hot glowing center
+          vec3 finalColor = mix(vColor, vec3(1.0, 1.0, 0.8), smoothstep(0.0, 0.1, 0.5 - dist));
+
+          gl_FragColor = vec4(finalColor, alpha);
+        }
+      `;
+
+      // ----------------------------------------------------------------------
+      // COMPONENT: FoliageLayer
+      // ----------------------------------------------------------------------
+
+      const COUNT = 12000;
+      const RADIUS = 4;
+      const HEIGHT = 12;
+      const SCATTER_RADIUS = 15;
+
+      const FoliageLayer = ({ state }) => {
+        const meshRef = useRef(null);
+        const materialRef = useRef(null);
+        const { viewport } = useThree();
+
+        // Generate Data Once
+        const [scatterPos, treePos, phases, sizes] = useMemo(() => {
+          const sPos = new Float32Array(COUNT * 3);
+          const tPos = new Float32Array(COUNT * 3);
+          const ph = new Float32Array(COUNT);
+          const sz = new Float32Array(COUNT);
+
+          for (let i = 0; i < COUNT; i++) {
+            const i3 = i * 3;
+
+            // 1. Scatter Position (Random Sphere)
+            const u = Math.random();
+            const v = Math.random();
+            const theta = 2 * Math.PI * u;
+            const phi = Math.acos(2 * v - 1);
+            const r = Math.cbrt(Math.random()) * SCATTER_RADIUS;
+            
+            sPos[i3] = r * Math.sin(phi) * Math.cos(theta);
+            sPos[i3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+            sPos[i3 + 2] = r * Math.cos(phi);
+
+            // 2. Tree Position (Cone Volume)
+            const y = (Math.random() * HEIGHT) - (HEIGHT / 2);
+            const normalizedY = (y + HEIGHT / 2) / HEIGHT;
+            
+            const coneR = (1.0 - normalizedY) * RADIUS; 
+            const rInBranch = Math.sqrt(Math.random()) * coneR;
+            const angle = Math.random() * Math.PI * 2;
+
+            tPos[i3] = Math.cos(angle) * rInBranch;
+            tPos[i3 + 1] = y;
+            tPos[i3 + 2] = Math.sin(angle) * rInBranch;
+
+            // 3. Attributes
+            ph[i] = Math.random() * Math.PI * 2;
+            sz[i] = Math.random() * 1.5 + 0.5;
+          }
+          return [sPos, tPos, ph, sz];
+        }, []);
+
+        useFrame((stateObj) => {
+          if (!materialRef.current) return;
+
+          // Update Time
+          materialRef.current.uniforms.uTime.value = stateObj.clock.elapsedTime;
+
+          // Lerp Morph Factor
+          const target = state === TreeMorphState.TREE_SHAPE ? 1.0 : 0.0;
+          materialRef.current.uniforms.uMorphFactor.value = THREE.MathUtils.lerp(
+            materialRef.current.uniforms.uMorphFactor.value,
+            target,
+            0.03
+          );
+        });
+
+        const uniforms = useMemo(() => ({
+          uTime: { value: 0 },
+          uMorphFactor: { value: 0 },
+          uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }
+        }), []);
+
+        return (
+          <points ref={meshRef}>
+            <bufferGeometry>
+              <bufferAttribute
+                attach="attributes-position"
+                count={COUNT}
+                array={treePos}
+                itemSize={3}
+              />
+              <bufferAttribute
+                attach="attributes-aTreePos"
+                count={COUNT}
+                array={treePos}
+                itemSize={3}
+              />
+              <bufferAttribute
+                attach="attributes-aScatterPos"
+                count={COUNT}
+                array={scatterPos}
+                itemSize={3}
+              />
+              <bufferAttribute
+                attach="attributes-aPhase"
+                count={COUNT}
+                array={phases}
+                itemSize={1}
+              />
+              <bufferAttribute
+                attach="attributes-aSize"
+                count={COUNT}
+                array={sizes}
+                itemSize={1}
+              />
+            </bufferGeometry>
+            <shaderMaterial
+              ref={materialRef}
+              vertexShader={foliageVertexShader}
+              fragmentShader={foliageFragmentShader}
+              uniforms={uniforms}
+              transparent
+              depthWrite={false}
+              blending={THREE.AdditiveBlending}
+            />
+          </points>
+        );
+      };
+
+      // ----------------------------------------------------------------------
+      // COMPONENT: OrnamentLayer
+      // ----------------------------------------------------------------------
+
+      const ORNAMENT_COUNT = 300;
+      const ORN_SCATTER_RADIUS = 12;
+      const TREE_HEIGHT_ORN = 11;
+      const TREE_BASE_RADIUS_ORN = 3.8;
+
+      const dummy = new THREE.Object3D();
+      const _position = new THREE.Vector3();
+
+      const OrnamentLayer = ({ state, type }) => {
+        const meshRef = useRef(null);
+
+        // Generate Data
+        const data = useMemo(() => {
+          return new Array(ORNAMENT_COUNT).fill(0).map((_, i) => {
+            // SCATTER POS
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            const r = 5 + Math.random() * ORN_SCATTER_RADIUS;
+            const sx = r * Math.sin(phi) * Math.cos(theta);
+            const sy = r * Math.sin(phi) * Math.sin(theta);
+            const sz = r * Math.cos(phi);
+
+            // TREE POS
+            const y = (Math.random() * TREE_HEIGHT_ORN) - (TREE_HEIGHT_ORN / 2);
+            const normY = (y + TREE_HEIGHT_ORN/2) / TREE_HEIGHT_ORN;
+            const coneR = (1.0 - normY) * TREE_BASE_RADIUS_ORN;
+            
+            const rTree = coneR + 0.2 + (Math.random() * 0.5); 
+            const angle = Math.random() * Math.PI * 2;
+            const tx = Math.cos(angle) * rTree;
+            const tz = Math.sin(angle) * rTree;
+
+            // Color Palette
+            const colors = [THEME.gold, THEME.goldDark, '#c0392b', '#ffffff', THEME.emeraldLight];
+            const color = new THREE.Color(colors[Math.floor(Math.random() * colors.length)]);
+            
+            if(color.getHexString() === new THREE.Color(THEME.gold).getHexString()) {
+              color.multiplyScalar(1.5); 
+            }
+
+            return {
+              scatterPos: new THREE.Vector3(sx, sy, sz),
+              treePos: new THREE.Vector3(tx, y, tz),
+              rotationSpeed: (Math.random() - 0.5) * 2,
+              phase: Math.random() * Math.PI * 2,
+              scale: Math.random() * 0.4 + 0.2,
+              color
+            };
+          });
+        }, []);
+
+        // Initialize Colors
+        useLayoutEffect(() => {
+          if(!meshRef.current) return;
+          data.forEach((d, i) => {
+            meshRef.current.setColorAt(i, d.color);
+          });
+          meshRef.current.instanceColor.needsUpdate = true;
+        }, [data]);
+
+        // Animation Loop
+        useFrame((stateObj) => {
+          if (!meshRef.current) return;
+          
+          const time = stateObj.clock.elapsedTime;
+          const isTree = state === TreeMorphState.TREE_SHAPE;
+          const targetMorph = isTree ? 1 : 0;
+
+          if (meshRef.current.userData.morph === undefined) meshRef.current.userData.morph = 0;
+          
+          meshRef.current.userData.morph = THREE.MathUtils.lerp(
+              meshRef.current.userData.morph, 
+              targetMorph, 
+              0.025 
+          );
+          
+          const morph = meshRef.current.userData.morph;
+
+          data.forEach((d, i) => {
+            _position.lerpVectors(d.scatterPos, d.treePos, morph);
+
+            const floatAmp = (1 - morph) * 0.5 + 0.05; 
+            const ySine = Math.sin(time * 0.5 + d.phase) * floatAmp;
+            _position.y += ySine;
+
+            const rotSpeed = d.rotationSpeed * (1 + (1 - morph));
+            dummy.rotation.set(
+              time * rotSpeed * 0.5,
+              time * rotSpeed,
+              time * rotSpeed * 0.2
+            );
+
+            dummy.position.copy(_position);
+            
+            const scaleBreath = 1 + Math.sin(time * 2 + d.phase) * 0.05;
+            dummy.scale.setScalar(d.scale * scaleBreath);
+
+            dummy.updateMatrix();
+            meshRef.current.setMatrixAt(i, dummy.matrix);
+          });
+
+          meshRef.current.instanceMatrix.needsUpdate = true;
+        });
+
+        return (
+          <instancedMesh ref={meshRef} args={[undefined, undefined, ORNAMENT_COUNT]} castShadow receiveShadow>
+            {type === 'box' ? <boxGeometry /> : <sphereGeometry args={[1, 16, 16]} />}
+            <meshStandardMaterial 
+              roughness={0.15} 
+              metalness={0.9} 
+              envMapIntensity={1.5}
+            />
+          </instancedMesh>
+        );
+      };
+
+      // ----------------------------------------------------------------------
+      // COMPONENT: StarTop (Updated 5-Point)
+      // ----------------------------------------------------------------------
+
+      const StarTop = ({ state }) => {
+        const groupRef = useRef(null);
+        const meshRef = useRef(null);
+
+        // Create 5-pointed Star Shape
+        const starShape = useMemo(() => {
+          const shape = new THREE.Shape();
+          const points = 5;
+          const outerRadius = 0.8;
+          const innerRadius = 0.38;
+
+          for (let i = 0; i < points * 2; i++) {
+            const angle = (i * Math.PI) / points;
+            const r = i % 2 === 0 ? outerRadius : innerRadius;
+
+            const x = Math.sin(angle) * r;
+            const y = Math.cos(angle) * r;
+
+            if (i === 0) shape.moveTo(x, y);
+            else shape.lineTo(x, y);
+          }
+          shape.closePath();
+          return shape;
+        }, []);
+
+        const extrudeSettings = useMemo(() => ({
+          steps: 1,
+          depth: 0.25,
+          bevelEnabled: true,
+          bevelThickness: 0.1,
+          bevelSize: 0.05,
+          bevelSegments: 4
+        }), []);
+
+        useLayoutEffect(() => {
+          if (meshRef.current) {
+            meshRef.current.geometry.center();
+          }
+        }, []);
+
+        const treePos = new THREE.Vector3(0, 6.2, 0); 
+        const scatterPos = useMemo(() => {
+          return new THREE.Vector3(
+            (Math.random() - 0.5) * 25,
+            12 + Math.random() * 5,
+            (Math.random() - 0.5) * 10
+          );
+        }, []);
+
+        useFrame((stateObj, delta) => {
+          if (!groupRef.current) return;
+
+          const isTree = state === TreeMorphState.TREE_SHAPE;
+          const targetPos = isTree ? treePos : scatterPos;
+          const targetScale = isTree ? 1 : 0.1; 
+
+          groupRef.current.position.lerp(targetPos, 0.03);
+          
+          const currentScale = groupRef.current.scale.x;
+          const nextScale = THREE.MathUtils.lerp(currentScale, targetScale, 0.03);
+          groupRef.current.scale.setScalar(nextScale);
+
+          groupRef.current.rotation.y += delta * 0.5;
+          groupRef.current.rotation.z = Math.sin(stateObj.clock.elapsedTime * 1.5) * 0.1;
+        });
+
+        return (
+          <group ref={groupRef}>
+            <mesh ref={meshRef} castShadow>
+              <extrudeGeometry args={[starShape, extrudeSettings]} />
+              <meshStandardMaterial
+                color={THEME.gold}
+                emissive={THEME.gold}
+                emissiveIntensity={3}
+                toneMapped={false}
+                roughness={0.1}
+                metalness={1}
+              />
+            </mesh>
+            
+            <mesh scale={0.4}>
+               <sphereGeometry args={[0.5, 16, 16]} />
+               <meshBasicMaterial color={THEME.goldPale} />
+            </mesh>
+
+            <pointLight color={THEME.gold} intensity={10} distance={10} decay={2} />
+          </group>
+        );
+      };
+
+      // ----------------------------------------------------------------------
+      // COMPONENT: Experience
+      // ----------------------------------------------------------------------
+
+      const Rig = ({ state }) => {
+        useFrame((stateObj) => {
+          const t = stateObj.clock.elapsedTime;
+          stateObj.camera.position.x = THREE.MathUtils.lerp(stateObj.camera.position.x, Math.sin(t / 4) * 2, 0.01);
+          stateObj.camera.position.y = THREE.MathUtils.lerp(stateObj.camera.position.y, Math.cos(t / 8) * 2 + 2, 0.01);
+          stateObj.camera.lookAt(0, 0, 0);
+        });
+        return null;
+      };
+
+      const Experience = ({ state }) => {
+        return (
+          <Canvas
+            shadows
+            dpr={[1, 2]}
+            camera={{ position: [0, 0, 25], fov: 35, near: 0.1, far: 100 }}
+            gl={{ alpha: false, antialias: false, toneMapping: THREE.ReinhardToneMapping, toneMappingExposure: 1.5 }}
+          >
+            <color attach="background" args={[THEME.emerald]} />
+            
+            <ambientLight intensity={0.5} color={THEME.emeraldLight} />
+            <spotLight 
+              position={[10, 20, 10]} 
+              angle={0.25} 
+              penumbra={1} 
+              intensity={200} 
+              color={THEME.gold} 
+              castShadow 
+              shadow-bias={-0.0001}
+            />
+            <pointLight position={[-10, -5, -10]} intensity={20} color="#00ffcc" />
+
+            <Environment preset="city" />
+
+            <group position={[0, -2, 0]}>
+              <FoliageLayer state={state} />
+              <OrnamentLayer state={state} type="box" />
+              <OrnamentLayer state={state} type="sphere" />
+              <StarTop state={state} />
+              <ContactShadows resolution={1024} scale={50} blur={2} opacity={0.5} far={10} color="#000000" />
+            </group>
+
+            <Stars radius={50} depth={50} count={2000} factor={4} saturation={0} fade speed={1} />
+            <Rig state={state} />
+            <OrbitControls 
+              enablePan={false} 
+              enableZoom={true} 
+              minPolarAngle={Math.PI / 2.5} 
+              maxPolarAngle={Math.PI / 1.8}
+              minDistance={10}
+              maxDistance={40}
+            />
+
+            <EffectComposer disableNormalPass>
+              <Bloom 
+                luminanceThreshold={0.8} 
+                mipmapBlur 
+                intensity={1.5} 
+                radius={0.4}
+              />
+              <Vignette eskil={false} offset={0.1} darkness={1.1} />
+              <Noise opacity={0.02} />
+            </EffectComposer>
+          </Canvas>
+        );
+      };
+
+      // ----------------------------------------------------------------------
+      // COMPONENT: App
+      // ----------------------------------------------------------------------
+
+      const App = () => {
+        const [treeState, setTreeState] = useState(TreeMorphState.TREE_SHAPE);
+
+        const toggleState = () => {
+          setTreeState((prev) => 
+            prev === TreeMorphState.TREE_SHAPE 
+              ? TreeMorphState.SCATTERED 
+              : TreeMorphState.TREE_SHAPE
+          );
+        };
+
+        return (
+          <div className="relative w-full h-screen overflow-hidden bg-black select-none font-serif">
+            <div className="absolute inset-0 z-0">
+              <Experience state={treeState} />
+            </div>
+
+            <div className="absolute inset-0 z-10 pointer-events-none flex flex-col justify-between p-8 md:p-12">
+              <header className="flex flex-col items-start gap-2 animate-fade-in-down">
+                <h1 className="text-4xl md:text-6xl text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-yellow-400 to-amber-600 font-bold tracking-tighter drop-shadow-lg filter">
+                  ARIX SIGNATURE
+                </h1>
+                <h2 className="text-xl md:text-2xl text-emerald-100/80 tracking-widest uppercase font-light border-b border-emerald-500/30 pb-2">
+                  Interactive Holiday Experience
+                </h2>
+              </header>
+
+              <footer className="flex flex-col md:flex-row items-end md:items-center justify-between gap-6 pointer-events-auto">
+                <div className="max-w-md text-emerald-100/60 text-sm md:text-base hidden md:block backdrop-blur-sm bg-black/20 p-4 rounded-lg border border-white/5">
+                  <p>
+                    "Experience the magic of convergence. Chaos finds order in the spirit of the season."
+                  </p>
+                </div>
+
+                <button
+                  onClick={toggleState}
+                  className="group relative px-8 py-4 bg-transparent overflow-hidden rounded-none border border-amber-400/50 transition-all duration-500 hover:border-amber-300 hover:shadow-[0_0_30px_rgba(251,191,36,0.4)]"
+                >
+                  <div className="absolute inset-0 w-full h-full bg-gradient-to-r from-emerald-900/80 to-black/80 transition-all duration-300 group-hover:opacity-90 opacity-100"></div>
+                  <div className="absolute top-0 -left-[100%] w-full h-full bg-gradient-to-r from-transparent via-white/20 to-transparent skew-x-12 transition-all duration-1000 group-hover:left-[100%]"></div>
+
+                  <span className="relative z-10 text-amber-100 font-bold tracking-[0.2em] text-sm md:text-lg uppercase group-hover:text-white transition-colors">
+                    {treeState === TreeMorphState.TREE_SHAPE ? 'Release Magic' : 'Gather Spirit'}
+                  </span>
+                </button>
+              </footer>
+            </div>
+
+            <div className="absolute top-0 left-0 w-32 h-32 bg-gradient-to-br from-amber-500/10 to-transparent pointer-events-none"></div>
+            <div className="absolute bottom-0 right-0 w-32 h-32 bg-gradient-to-tl from-emerald-500/10 to-transparent pointer-events-none"></div>
+          </div>
+        );
+      };
+
+      // ----------------------------------------------------------------------
+      // MOUNT
+      // ----------------------------------------------------------------------
+
+      const root = createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>
